@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import ntpath
+import stat
 import urllib.request
 import urllib.error
 import tempfile
@@ -20,7 +22,25 @@ SCANS_FILE = BASE_DIR / "scans.json"
 CATALOG_FILE = BASE_DIR / "models_catalog.json"
 SCANS = {}
 
+MAX_UPLOAD_FILES = 1000
+MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024     # 25 MB per file
+MAX_UPLOAD_TOTAL_BYTES = 50 * 1024 * 1024    # 50 MB total uncompressed / uploaded
+MAX_ZIP_UPLOAD_BYTES = 50 * 1024 * 1024      # 50 MB raw .zip upload
+MAX_ZIP_COMPRESSION_RATIO = 100              # Flag high-ratio decompression bombs
+ZIP_RATIO_CHECK_MIN_BYTES = 1024 * 1024      # Enforce ratio check once an entry exceeds 1 MB
+UPLOAD_STREAM_CHUNK_SIZE = 64 * 1024         # 64 KB streaming chunks
+
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 60 * 1024 * 1024
+
+
+class UploadValidationError(ValueError):
+    """Raised when an uploaded archive or folder fails security validation."""
+
+
+@app.errorhandler(413)
+def handle_request_too_large(_err):
+    return jsonify({"success": False, "error": "Upload exceeds maximum allowed request size"}), 413
 
 ENV_API_KEY_VARS = {
     "anthropic": "ANTHROPIC_API_KEY",
@@ -848,6 +868,9 @@ def run_analysis_task(scan_id, path=None, is_folder=False, extract_dir=None, fil
         if extract_dir:
             try:
                 shutil.rmtree(extract_dir)
+                parent_dir = os.path.dirname(os.path.abspath(extract_dir))
+                if os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                    os.rmdir(parent_dir)
             except Exception:
                 pass
 
@@ -946,6 +969,208 @@ def analyse():
     threading.Thread(target=run_analysis_task, args=(scan_id, path, False, None, None)).start()
     return jsonify({"success": True, "scan_id": scan_id})
 
+def _resolve_safe_relative_path(base_dir, raw_rel_path: str, allow_empty: bool = False):
+    """Validate and resolve a relative upload/archive path strictly inside base_dir."""
+    if not isinstance(raw_rel_path, str) or "\x00" in raw_rel_path:
+        raise UploadValidationError("Invalid path in upload")
+
+    normalized = raw_rel_path.replace("\\", "/")
+    if ntpath.splitdrive(raw_rel_path)[0] or ntpath.splitdrive(normalized)[0]:
+        raise UploadValidationError(f"Drive-prefixed path not allowed: {raw_rel_path}")
+    if normalized.startswith("/"):
+        raise UploadValidationError(f"Absolute path not allowed: {raw_rel_path}")
+
+    parts = []
+    for segment in normalized.split("/"):
+        if segment == "" or segment == ".":
+            continue
+        if segment == "..":
+            raise UploadValidationError(f"Path traversal detected: {raw_rel_path}")
+        parts.append(segment)
+
+    base_real = os.path.realpath(base_dir)
+    if not parts:
+        if allow_empty:
+            return "", base_real
+        raise UploadValidationError(f"Invalid empty path: {raw_rel_path}")
+
+    target_real = os.path.realpath(os.path.join(base_real, *parts))
+    if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
+        raise UploadValidationError(f"Path escapes extraction root: {raw_rel_path}")
+
+    return "/".join(parts), target_real
+
+
+def _ensure_safe_parent_dir(base_real: str, target_real: str) -> None:
+    """Create parent directories and confirm the resolved parent stays within base_real."""
+    parent_dir = os.path.dirname(target_real)
+    os.makedirs(parent_dir, exist_ok=True)
+    parent_real = os.path.realpath(parent_dir)
+    if os.path.commonpath([base_real, parent_real]) != base_real:
+        raise UploadValidationError("Target parent directory resolves outside extraction root")
+
+
+def _copy_stream_bounded(
+    src,
+    dst,
+    max_bytes: int,
+    total_bytes: int,
+    max_total_bytes: int,
+    label: str,
+    compress_size: int = None,
+    max_ratio: int = None,
+    ratio_min_bytes: int = ZIP_RATIO_CHECK_MIN_BYTES,
+):
+    """Copy stream in fixed chunks while enforcing file, total, and compression-ratio limits."""
+    entry_bytes = 0
+    while True:
+        chunk = src.read(UPLOAD_STREAM_CHUNK_SIZE)
+        if not chunk:
+            break
+        chunk_len = len(chunk)
+        entry_bytes += chunk_len
+        total_bytes += chunk_len
+        if entry_bytes > max_bytes:
+            raise UploadValidationError(
+                f"Entry '{label}' exceeds maximum allowed file size ({max_bytes} bytes)"
+            )
+        if total_bytes > max_total_bytes:
+            raise UploadValidationError(
+                f"Archive or upload exceeds maximum total allowed size ({max_total_bytes} bytes)"
+            )
+        if max_ratio is not None and entry_bytes > ratio_min_bytes:
+            if compress_size is None or compress_size <= 0 or (entry_bytes / compress_size) > max_ratio:
+                raise UploadValidationError(
+                    f"Suspicious compression ratio detected in '{label}' (possible zip bomb)"
+                )
+        dst.write(chunk)
+    return entry_bytes, total_bytes
+
+
+def _check_path_conflicts(parts: list, seen_files: set, seen_dirs: set, is_dir: bool, rel_norm: str) -> None:
+    """Reject duplicate entries and file/directory name collisions (case-insensitive)."""
+    norm_key = rel_norm.lower()
+    if norm_key in seen_files or (not is_dir and norm_key in seen_dirs):
+        raise UploadValidationError(f"Duplicate or conflicting entry detected: {rel_norm}")
+
+    for idx in range(1, len(parts)):
+        ancestor_key = "/".join(parts[:idx]).lower()
+        if ancestor_key in seen_files:
+            raise UploadValidationError(f"Path conflicts with existing file entry: {rel_norm}")
+
+
+def safe_extract_zip(
+    zip_path,
+    extract_dir,
+    max_files: int = MAX_UPLOAD_FILES,
+    max_file_bytes: int = MAX_UPLOAD_FILE_BYTES,
+    max_total_bytes: int = MAX_UPLOAD_TOTAL_BYTES,
+    max_ratio: int = MAX_ZIP_COMPRESSION_RATIO,
+    ratio_min_bytes: int = ZIP_RATIO_CHECK_MIN_BYTES,
+):
+    """Safely extract a ZIP archive with streaming size, count, ratio, symlink, duplicate, and Zip Slip checks."""
+    base_real = os.path.realpath(extract_dir)
+    seen_files = set()
+    seen_dirs = set()
+    file_count = 0
+    total_bytes = 0
+
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        for info in zf.infolist():
+            unix_type = (info.external_attr >> 16) & 0o170000
+            if unix_type == stat.S_IFLNK:
+                raise UploadValidationError(f"Symbolic link not allowed in zip archive: {info.filename}")
+            if unix_type != 0 and unix_type not in (stat.S_IFREG, stat.S_IFDIR):
+                raise UploadValidationError(f"Unsupported special file type in zip archive: {info.filename}")
+            if info.flag_bits & 0x1:
+                raise UploadValidationError(f"Encrypted zip entries are not supported: {info.filename}")
+
+            is_dir = info.is_dir() or unix_type == stat.S_IFDIR
+            rel_norm, target_real = _resolve_safe_relative_path(base_real, info.filename, allow_empty=is_dir)
+            if is_dir and rel_norm == "":
+                continue
+
+            parts = rel_norm.split("/")
+            _check_path_conflicts(parts, seen_files, seen_dirs, is_dir, rel_norm)
+
+            if is_dir:
+                seen_dirs.add(rel_norm.lower())
+                os.makedirs(target_real, exist_ok=True)
+                if os.path.commonpath([base_real, os.path.realpath(target_real)]) != base_real:
+                    raise UploadValidationError(f"Directory escapes extraction root: {info.filename}")
+                continue
+
+            seen_files.add(rel_norm.lower())
+            file_count += 1
+            if file_count > max_files:
+                raise UploadValidationError(f"Zip archive exceeds maximum allowed file count ({max_files})")
+
+            if info.file_size < 0 or info.compress_size < 0:
+                raise UploadValidationError(f"Invalid size metadata in zip entry: {rel_norm}")
+            if info.file_size > max_file_bytes:
+                raise UploadValidationError(
+                    f"Zip entry '{rel_norm}' exceeds maximum allowed file size ({max_file_bytes} bytes)"
+                )
+            if total_bytes + info.file_size > max_total_bytes:
+                raise UploadValidationError(
+                    f"Zip archive exceeds maximum total uncompressed size ({max_total_bytes} bytes)"
+                )
+
+            _ensure_safe_parent_dir(base_real, target_real)
+            with zf.open(info, 'r') as src, open(target_real, 'wb') as dst:
+                _, total_bytes = _copy_stream_bounded(
+                    src,
+                    dst,
+                    max_bytes=max_file_bytes,
+                    total_bytes=total_bytes,
+                    max_total_bytes=max_total_bytes,
+                    label=rel_norm,
+                    compress_size=info.compress_size,
+                    max_ratio=max_ratio,
+                    ratio_min_bytes=ratio_min_bytes,
+                )
+
+    return {"file_count": file_count, "total_bytes": total_bytes}
+
+
+def save_uploaded_folder(
+    files,
+    paths,
+    extract_dir,
+    max_files: int = MAX_UPLOAD_FILES,
+    max_file_bytes: int = MAX_UPLOAD_FILE_BYTES,
+    max_total_bytes: int = MAX_UPLOAD_TOTAL_BYTES,
+):
+    """Safely persist multipart folder uploads with bounded count, size, duplicate, and traversal checks."""
+    if len(files) > max_files:
+        raise UploadValidationError(f"Folder upload exceeds maximum allowed file count ({max_files})")
+
+    base_real = os.path.realpath(extract_dir)
+    seen_files = set()
+    seen_dirs = set()
+    total_bytes = 0
+
+    for idx, file in enumerate(files):
+        raw_path = paths[idx] if idx < len(paths) and paths[idx] else (file.filename or f"file_{idx}")
+        rel_norm, target_real = _resolve_safe_relative_path(base_real, raw_path, allow_empty=False)
+        parts = rel_norm.split("/")
+        _check_path_conflicts(parts, seen_files, seen_dirs, False, rel_norm)
+        seen_files.add(rel_norm.lower())
+
+        _ensure_safe_parent_dir(base_real, target_real)
+        with open(target_real, 'wb') as dst:
+            _, total_bytes = _copy_stream_bounded(
+                file.stream,
+                dst,
+                max_bytes=max_file_bytes,
+                total_bytes=total_bytes,
+                max_total_bytes=max_total_bytes,
+                label=rel_norm,
+            )
+
+    return {"file_count": len(seen_files), "total_bytes": total_bytes}
+
+
 @app.route('/analyse-zip', methods=['POST'])
 def analyse_zip():
     if 'file' not in request.files:
@@ -964,16 +1189,20 @@ def analyse_zip():
     os.makedirs(extract_dir, exist_ok=True)
     
     try:
-        file.save(zip_path)
-        extract_dir_resolved = Path(extract_dir).resolve()
-        
-        with zipfile.ZipFile(zip_path, 'r') as zf:
-            # Defend against Zip Slip path traversal
-            for member in zf.infolist():
-                member_target = (extract_dir_resolved / member.filename).resolve()
-                if not str(member_target).startswith(str(extract_dir_resolved)):
-                    raise ValueError(f"Zip slip path traversal detected in zip member: {member.filename}")
-            zf.extractall(extract_dir)
+        with open(zip_path, 'wb') as dst:
+            _copy_stream_bounded(
+                file.stream,
+                dst,
+                max_bytes=MAX_ZIP_UPLOAD_BYTES,
+                total_bytes=0,
+                max_total_bytes=MAX_ZIP_UPLOAD_BYTES,
+                label=file.filename,
+            )
+        safe_extract_zip(zip_path, extract_dir)
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
             
         scan_id = str(uuid.uuid4())
         with scans_lock:
@@ -985,6 +1214,9 @@ def analyse_zip():
         save_scans()
         threading.Thread(target=run_analysis_task, args=(scan_id, None, False, extract_dir, file.filename)).start()
         return jsonify({"success": True, "scan_id": scan_id})
+    except (UploadValidationError, zipfile.BadZipFile) as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return jsonify({"success": False, "error": str(e)}), 400
     except Exception as e:
         shutil.rmtree(temp_dir, ignore_errors=True)
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1001,23 +1233,17 @@ def analyse_folder():
     temp_dir = tempfile.mkdtemp()
     extract_dir = os.path.join(temp_dir, "folder")
     os.makedirs(extract_dir, exist_ok=True)
-    extract_dir_resolved = Path(extract_dir).resolve()
     
     root_folder_name = "Uploaded Folder"
     if paths and len(paths) > 0:
         first_path = paths[0].replace('\\', '/')
         if '/' in first_path:
-            root_folder_name = first_path.split('/')[0]
+            candidate = first_path.split('/')[0].strip()
+            if candidate and candidate not in ('.', '..') and not ntpath.splitdrive(candidate)[0]:
+                root_folder_name = candidate
 
     try:
-        for idx, file in enumerate(files):
-            rel_path = paths[idx] if idx < len(paths) and paths[idx] else (file.filename or f"file_{idx}")
-            clean_rel = os.path.normpath(rel_path.replace('\\', '/')).lstrip('/\\.')
-            target_file_path = (extract_dir_resolved / clean_rel).resolve()
-            if not str(target_file_path).startswith(str(extract_dir_resolved)):
-                raise ValueError(f"Path traversal detected in upload path: {rel_path}")
-            os.makedirs(os.path.dirname(str(target_file_path)), exist_ok=True)
-            file.save(str(target_file_path))
+        save_uploaded_folder(files, paths, extract_dir)
             
         scan_id = str(uuid.uuid4())
         with scans_lock:
@@ -1029,6 +1255,9 @@ def analyse_folder():
         save_scans()
         threading.Thread(target=run_analysis_task, args=(scan_id, None, True, extract_dir, root_folder_name)).start()
         return jsonify({"success": True, "scan_id": scan_id})
+    except UploadValidationError as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return jsonify({"success": False, "error": str(e)}), 400
     except Exception as e:
         shutil.rmtree(temp_dir, ignore_errors=True)
         return jsonify({"success": False, "error": str(e)}), 500

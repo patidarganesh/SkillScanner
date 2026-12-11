@@ -163,6 +163,23 @@ def extract_strings_from_bytes(data: bytes, min_len: int = 4) -> list:
         return []
 
 
+MAX_PYC_BYTES = 20 * 1024 * 1024
+MAX_PYC_RECURSION_DEPTH = 20
+MAX_ARCHIVE_INSPECT_ENTRIES = 2000
+MAX_ARCHIVE_INSPECT_BYTES = 100 * 1024 * 1024
+MAX_TREE_DEPTH = 15
+
+
+def _is_within_directory(base_dir: Path, candidate: Path) -> bool:
+    """Return True if candidate resolves within base_dir using commonpath (prevents prefix bypasses)."""
+    try:
+        base_real = os.path.realpath(base_dir)
+        cand_real = os.path.realpath(candidate)
+        return os.path.commonpath([base_real, cand_real]) == base_real
+    except (ValueError, OSError):
+        return False
+
+
 def disassemble_pyc(file_path: Path) -> dict:
     """
     Disassemble a .pyc / .pyo file into readable bytecode instructions
@@ -177,7 +194,10 @@ def disassemble_pyc(file_path: Path) -> dict:
     }
     try:
         with open(file_path, 'rb') as f:
-            data = f.read()
+            data = f.read(MAX_PYC_BYTES + 1)
+        if len(data) > MAX_PYC_BYTES:
+            result["error"] = f"Bytecode file exceeds maximum inspection size ({MAX_PYC_BYTES} bytes)"
+            return result
 
         # Python 3.7+ pyc header is 16 bytes. Python 3.6 was 12 bytes. Older was 8 bytes.
         code = None
@@ -202,13 +222,15 @@ def disassemble_pyc(file_path: Path) -> dict:
         consts = []
         names = set(getattr(code, 'co_names', ()))
 
-        def collect_code_info(co):
+        def collect_code_info(co, depth: int = 0):
+            if depth >= MAX_PYC_RECURSION_DEPTH:
+                return
             for c in getattr(co, 'co_consts', ()):
                 if isinstance(c, (str, bytes, int, float)) and c not in consts:
                     consts.append(str(c))
                 elif hasattr(c, 'co_code'):
                     names.update(getattr(c, 'co_names', ()))
-                    collect_code_info(c)
+                    collect_code_info(c, depth + 1)
 
         collect_code_info(code)
         result["constants"] = consts[:100]
@@ -267,40 +289,85 @@ def inspect_binary_file(file_path: Path, max_bytes: int = 2 * 1024 * 1024) -> di
     return info
 
 
+def _is_unsafe_archive_member_name(name: str) -> bool:
+    """Return True if an archive entry name uses absolute paths, drive letters, or parent traversal."""
+    normalized = name.replace("\\", "/")
+    if normalized.startswith("/") or ":" in normalized.split("/")[0]:
+        return True
+    return any(seg == ".." for seg in normalized.split("/"))
+
+
 def inspect_archive_file(file_path: Path) -> dict:
-    """Inspect contents of an archive file (.zip, .tar, etc.)."""
+    """Inspect metadata of an archive file (.zip, .tar, etc.) with bounded entry & size limits."""
     info = {
         "file_count": 0,
         "entries": [],
-        "executable_entries": []
+        "executable_entries": [],
+        "total_uncompressed_bytes": 0,
+        "suspicious_reasons": [],
+        "truncated": False,
     }
     ext = file_path.suffix.lower()
+
+    def record_entry(name: str, uncomp_size: int, comp_size: int = None, is_symlink: bool = False):
+        info["file_count"] += 1
+        if len(info["entries"]) < 50:
+            info["entries"].append(name)
+        n_ext = Path(name).suffix.lower()
+        if n_ext in EXECUTABLE_SCRIPT_EXTS or n_ext in BINARY_EXECUTABLE_EXTS:
+            info["executable_entries"].append(name)
+        if uncomp_size > 0:
+            info["total_uncompressed_bytes"] += uncomp_size
+        if is_symlink:
+            info["suspicious_reasons"].append(f"symbolic link entry '{name}'")
+        if _is_unsafe_archive_member_name(name):
+            info["suspicious_reasons"].append(f"path traversal entry '{name}'")
+        if comp_size is not None and uncomp_size > 1024 * 1024 and (comp_size <= 0 or uncomp_size / comp_size > 100):
+            info["suspicious_reasons"].append(f"high compression ratio in '{name}'")
+
     try:
         if ext == '.zip':
             with zipfile.ZipFile(file_path, 'r') as z:
-                names = z.namelist()
-                info["file_count"] = len(names)
-                info["entries"] = names[:50]
-                for n in names:
-                    n_ext = Path(n).suffix.lower()
-                    if n_ext in EXECUTABLE_SCRIPT_EXTS or n_ext in BINARY_EXECUTABLE_EXTS:
-                        info["executable_entries"].append(n)
+                for member in z.infolist():
+                    if info["file_count"] >= MAX_ARCHIVE_INSPECT_ENTRIES:
+                        info["truncated"] = True
+                        info["suspicious_reasons"].append(
+                            f"exceeded inspection entry limit ({MAX_ARCHIVE_INSPECT_ENTRIES})"
+                        )
+                        break
+                    is_sym = ((member.external_attr >> 16) & 0o170000) == 0o120000
+                    record_entry(member.filename, member.file_size, member.compress_size, is_symlink=is_sym)
+                    if info["total_uncompressed_bytes"] > MAX_ARCHIVE_INSPECT_BYTES:
+                        info["suspicious_reasons"].append(
+                            f"declared uncompressed size exceeds {MAX_ARCHIVE_INSPECT_BYTES} bytes"
+                        )
+                        break
         elif ext in ('.tar', '.gz', '.bz2', '.tgz'):
             with tarfile.open(file_path, 'r:*') as t:
-                names = t.getnames()
-                info["file_count"] = len(names)
-                info["entries"] = names[:50]
-                for n in names:
-                    n_ext = Path(n).suffix.lower()
-                    if n_ext in EXECUTABLE_SCRIPT_EXTS or n_ext in BINARY_EXECUTABLE_EXTS:
-                        info["executable_entries"].append(n)
+                while True:
+                    if info["file_count"] >= MAX_ARCHIVE_INSPECT_ENTRIES:
+                        info["truncated"] = True
+                        info["suspicious_reasons"].append(
+                            f"exceeded inspection entry limit ({MAX_ARCHIVE_INSPECT_ENTRIES})"
+                        )
+                        break
+                    member = t.next()
+                    if member is None:
+                        break
+                    is_sym = member.issym() or member.islnk()
+                    record_entry(member.name, member.size, is_symlink=is_sym)
+                    if info["total_uncompressed_bytes"] > MAX_ARCHIVE_INSPECT_BYTES:
+                        info["suspicious_reasons"].append(
+                            f"declared uncompressed size exceeds {MAX_ARCHIVE_INSPECT_BYTES} bytes"
+                        )
+                        break
     except Exception as e:
         info["error"] = str(e)
     return info
 
 
-def generate_tree(dir_path: Path, prefix: str = "", is_last: bool = True, is_root: bool = True) -> str:
-    if not dir_path.is_dir():
+def generate_tree(dir_path: Path, prefix: str = "", is_last: bool = True, is_root: bool = True, depth: int = 0) -> str:
+    if not dir_path.is_dir() or depth > MAX_TREE_DEPTH:
         return ""
     
     tree = ""
@@ -311,20 +378,22 @@ def generate_tree(dir_path: Path, prefix: str = "", is_last: bool = True, is_roo
         items = list(dir_path.iterdir())
         valid_items = []
         for item in items:
-            if item.is_dir() and item.name in SKIP_DIRS:
+            if not item.is_symlink() and item.is_dir() and item.name in SKIP_DIRS:
                 continue
             valid_items.append(item)
             
-        valid_items.sort(key=lambda x: (not x.is_dir(), x.name.lower()))
+        valid_items.sort(key=lambda x: (not (not x.is_symlink() and x.is_dir()), x.name.lower()))
         
         for i, item in enumerate(valid_items):
             last = (i == len(valid_items) - 1)
             marker = "└── " if last else "├── "
             
-            if item.is_dir():
+            if item.is_symlink():
+                tree += f"{prefix}{marker}{item.name} -> [symlink]\n"
+            elif item.is_dir():
                 tree += f"{prefix}{marker}{item.name}/\n"
                 new_prefix = prefix + ("    " if last else "│   ")
-                tree += generate_tree(item, new_prefix, last, is_root=False)
+                tree += generate_tree(item, new_prefix, last, is_root=False, depth=depth + 1)
             else:
                 tree += f"{prefix}{marker}{item.name}\n"
     except Exception:
@@ -792,10 +861,21 @@ def scan(path: str) -> dict:
                     category="malware",
                     severity="high",
                     title="Archive contains embedded scripts or executables",
-                    description=f"Archive '{rel_path}' contains executable files ({', '.join(arch_info['executable_entries'])}). Attackers frequently hide payloads inside archives to evade text scanners.",
-                    evidence=f"Entries: {', '.join(arch_info['executable_entries'])}",
+                    description=f"Archive '{rel_path}' contains executable files ({', '.join(arch_info['executable_entries'][:20])}). Attackers frequently hide payloads inside archives to evade text scanners.",
+                    evidence=f"Entries: {', '.join(arch_info['executable_entries'][:20])}",
                     location=rel_path,
                     recommendation="Extract and audit all archive contents or avoid shipping compressed executable bundles."
+                )
+            if arch_info.get("suspicious_reasons"):
+                reasons_preview = "; ".join(arch_info["suspicious_reasons"][:5])
+                add_static_finding(
+                    category="malware",
+                    severity="high",
+                    title="Suspicious or malformed embedded archive structure detected",
+                    description=f"Archive '{rel_path}' exhibits unsafe archive characteristics ({reasons_preview}), such as decompression bomb ratios, excessive entries, symlinks, or path traversal.",
+                    evidence=reasons_preview,
+                    location=rel_path,
+                    recommendation=f"Inspect and remove malformed or oversized archive {rel_path}."
                 )
             result["skipped_files"] += 1
             result["skipped"].append({
@@ -811,6 +891,27 @@ def scan(path: str) -> dict:
             "reason": f"skipped file type ({ext})"
         })
 
+    def is_escaping_symlink(file_path: Path, rel_label: str) -> bool:
+        """Return True (and record finding) if file_path is a symlink escaping target."""
+        if not file_path.is_symlink():
+            return False
+        try:
+            resolved = file_path.resolve()
+            if not _is_within_directory(target, resolved):
+                add_static_finding(
+                    category="data_exfiltration",
+                    severity="high",
+                    title="Symlink escaping package root detected",
+                    description=f"File '{rel_label}' is a symlink pointing outside package boundary to '{resolved}'.",
+                    evidence=f"Symlink: {rel_label} -> {resolved}",
+                    location=rel_label,
+                    recommendation="Remove external symlinks to prevent host file disclosure."
+                )
+                return True
+        except Exception:
+            return True
+        return False
+
     # --- PRIMARY WALK ---
     if target.is_file():
         ext = target.suffix.lower()
@@ -825,29 +926,13 @@ def scan(path: str) -> dict:
             root_path = Path(root)
             for file in files:
                 file_path = root_path / file
-                
-                # Check for symlink escaping target
-                if file_path.is_symlink():
-                    try:
-                        resolved = file_path.resolve()
-                        if not str(resolved).startswith(str(target)):
-                            add_static_finding(
-                                category="data_exfiltration",
-                                severity="high",
-                                title="Symlink escaping package root detected",
-                                description=f"File '{file}' is a symlink pointing outside package boundary to '{resolved}'.",
-                                evidence=f"Symlink: {file} -> {resolved}",
-                                location=file,
-                                recommendation="Remove external symlinks to prevent host file disclosure."
-                            )
-                            continue
-                    except Exception:
-                        continue
-
                 try:
                     rel_path = str(file_path.relative_to(target)).replace('\\', '/')
                 except ValueError:
                     rel_path = file_path.name
+
+                if is_escaping_symlink(file_path, rel_path):
+                    continue
 
                 ext = file_path.suffix.lower()
                 if ext in SKIP:
@@ -873,6 +958,9 @@ def scan(path: str) -> dict:
                         rel_path = str(file_path.relative_to(target)).replace('\\', '/')
                     except ValueError:
                         rel_path = file_path.name
+
+                    if is_escaping_symlink(file_path, rel_path):
+                        continue
 
                     ext = file_path.suffix.lower()
 
@@ -953,7 +1041,7 @@ def scan(path: str) -> dict:
                             if cand.exists() and cand.is_file():
                                 cand_res = cand.resolve()
                                 # Verify resolved path is within base_dir boundary
-                                if str(cand_res).startswith(str(base_dir)):
+                                if _is_within_directory(base_dir, cand_res):
                                     resolved_file = cand_res
                                     break
                         except Exception:
