@@ -3,8 +3,11 @@ import re
 import json
 import ntpath
 import stat
+import socket
+import ipaddress
 import urllib.request
 import urllib.error
+import urllib.parse
 import tempfile
 import zipfile
 import threading
@@ -36,6 +39,176 @@ app.config['MAX_CONTENT_LENGTH'] = 60 * 1024 * 1024
 
 class UploadValidationError(ValueError):
     """Raised when an uploaded archive or folder fails security validation."""
+
+
+class OutboundURLError(ValueError):
+    """Raised when an outbound HTTP URL fails SSRF/scheme validation."""
+
+
+MAX_OUTBOUND_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB cap for API/catalog HTTP responses
+
+
+def _is_disallowed_ip(ip_obj, allow_local: bool) -> bool:
+    """Return True if an IP address is disallowed (metadata, link-local, multicast, or private when disallowed)."""
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+    if ip_obj.is_loopback:
+        return not allow_local
+    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_reserved:
+        return True
+    if not allow_local and ip_obj.is_private:
+        return True
+    return False
+
+
+def _validate_outbound_url(raw_url: str, allow_local: bool = False) -> str:
+    """Validate an outbound URL against SSRF, unsafe schemes, embedded credentials, and private/metadata IPs."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise OutboundURLError("URL must be a non-empty string")
+
+    url = raw_url.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise OutboundURLError("URL contains invalid control characters")
+
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise OutboundURLError(f"Disallowed URL scheme '{scheme or 'none'}': only http/https are allowed")
+
+    if parsed.username or parsed.password:
+        raise OutboundURLError("Embedded credentials in URL are not allowed")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise OutboundURLError("URL must include a valid hostname")
+
+    if not allow_local and (hostname == "localhost" or hostname.endswith(".localhost")):
+        raise OutboundURLError("Loopback hostname is not allowed for this provider")
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_disallowed_ip(ip_obj, allow_local=allow_local):
+            raise OutboundURLError(f"Disallowed IP address in URL: {hostname}")
+        return url
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return url
+
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        resolved_ip_str = sockaddr[0].split("%")[0]
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_ip_str)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(resolved_ip, allow_local=allow_local):
+            raise OutboundURLError(f"Hostname '{hostname}' resolves to disallowed IP '{resolved_ip_str}'")
+
+    return url
+
+
+def _build_safe_opener(allow_local: bool = False):
+    """Build a urllib opener whose redirect handler re-validates every redirect target."""
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _validate_outbound_url(newurl, allow_local=allow_local)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _open_url_safely(req: urllib.request.Request, timeout: int = 10, allow_local: bool = False, max_bytes: int = MAX_OUTBOUND_RESPONSE_BYTES) -> bytes:
+    """Validate URL + redirects and read up to max_bytes from an HTTP(S) response."""
+    _validate_outbound_url(req.full_url, allow_local=allow_local)
+    opener = _build_safe_opener(allow_local=allow_local)
+    with opener.open(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise OutboundURLError(f"Outbound HTTP response exceeded {max_bytes} bytes limit")
+        return data
+
+
+def _extract_host_only(host_header: str) -> str:
+    """Return lowercase hostname from an HTTP Host header without port."""
+    if not host_header:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(f"//{host_header.strip()}")
+        return (parsed.hostname or "").lower()
+    except Exception:
+        return ""
+
+
+@app.before_request
+def _security_guard():
+    """Enforce Host validation (DNS rebinding defense) and same-origin CSRF checks."""
+    req_host_only = _extract_host_only(request.host)
+    allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+    try:
+        cfg_host = str((load_config().get("server") or {}).get("host", "")).strip().lower()
+        if cfg_host and cfg_host != "0.0.0.0":
+            allowed_hosts.add(cfg_host)
+    except Exception:
+        pass
+
+    if not os.getenv("SKILLSCAN_ALLOW_REMOTE_HOST"):
+        if req_host_only not in allowed_hosts:
+            return jsonify({"success": False, "error": "Forbidden Host header"}), 403
+
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return jsonify({"success": False, "error": "Cross-site requests are forbidden"}), 403
+
+        req_netloc = (request.host or "").strip().lower()
+        origin = request.headers.get("Origin")
+        if origin is not None:
+            origin_str = origin.strip()
+            if origin_str.lower() == "null" or not origin_str:
+                return jsonify({"success": False, "error": "Untrusted Origin"}), 403
+            origin_netloc = (urllib.parse.urlparse(origin_str).netloc or "").strip().lower()
+            if origin_netloc != req_netloc:
+                return jsonify({"success": False, "error": "Cross-origin request rejected"}), 403
+        else:
+            referer = request.headers.get("Referer")
+            if referer:
+                ref_netloc = (urllib.parse.urlparse(referer.strip()).netloc or "").strip().lower()
+                if ref_netloc != req_netloc:
+                    return jsonify({"success": False, "error": "Cross-origin Referer rejected"}), 403
+
+
+@app.after_request
+def _add_security_headers(response):
+    """Attach baseline browser and API hardening headers to all responses."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "script-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'; "
+        "form-action 'self'"
+    )
+    if request.path.startswith("/api/") or request.path == "/config":
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.errorhandler(413)
@@ -344,22 +517,24 @@ def _init_catalog():
     def refresh_worker():
         try:
             req = urllib.request.Request('https://models.dev/api.json', headers={'User-Agent': 'SkillScanner/1.0'})
-            with urllib.request.urlopen(req, timeout=5) as r:
-                data = json.loads(r.read().decode('utf-8'))
-                for p_id, p_info in data.items():
-                    m_list = list(p_info.get('models', {}).keys())
-                    if m_list:
-                        DYNAMIC_CATALOG[p_id] = {
-                            "id": p_id,
-                            "name": p_info.get("name", p_id),
-                            "api": p_info.get("api") or "",
-                            "env": p_info.get("env") or [],
-                            "npm": p_info.get("npm") or "",
-                            "models": m_list
-                        }
-                _ensure_core_providers()
-                with open(CATALOG_FILE, 'w', encoding='utf-8') as f:
-                    json.dump(DYNAMIC_CATALOG, f, indent=2)
+            raw_bytes = _open_url_safely(req, timeout=5, allow_local=False)
+            data = json.loads(raw_bytes.decode('utf-8'))
+            for p_id, p_info in data.items():
+                m_list = list(p_info.get('models', {}).keys())
+                if m_list:
+                    DYNAMIC_CATALOG[p_id] = {
+                        "id": p_id,
+                        "name": p_info.get("name", p_id),
+                        "api": p_info.get("api") or "",
+                        "env": p_info.get("env") or [],
+                        "npm": p_info.get("npm") or "",
+                        "models": m_list
+                    }
+            _ensure_core_providers()
+            temp_cat = CATALOG_FILE.with_suffix('.tmp')
+            with open(temp_cat, 'w', encoding='utf-8') as f:
+                json.dump(DYNAMIC_CATALOG, f, indent=2)
+            temp_cat.replace(CATALOG_FILE)
         except Exception:
             pass
 
@@ -461,7 +636,18 @@ def _resolve_api_key(provider_name: str, provider_conf: dict) -> str:
 
     return api_key
 
-scans_lock = threading.Lock()
+scans_lock = threading.RLock()
+
+def _write_json_private(target_path: Path, data_obj) -> None:
+    """Atomically write JSON to disk with owner-only permissions on POSIX systems."""
+    temp_file = target_path.with_suffix('.tmp')
+    with open(temp_file, 'w', encoding='utf-8') as f:
+        json.dump(data_obj, f, indent=2)
+    try:
+        os.chmod(temp_file, 0o600)
+    except OSError:
+        pass
+    temp_file.replace(target_path)
 
 def load_config():
     config_path = BASE_DIR / 'config.json'
@@ -493,10 +679,7 @@ def load_scans():
 def save_scans():
     with scans_lock:
         try:
-            temp_file = SCANS_FILE.with_suffix('.tmp')
-            with open(temp_file, 'w', encoding='utf-8') as f:
-                json.dump(SCANS, f, indent=2)
-            temp_file.replace(SCANS_FILE)
+            _write_json_private(SCANS_FILE, SCANS)
         except Exception as e:
             print(f"Error saving scans: {e}")
 
@@ -642,6 +825,9 @@ def clean_json(raw: str) -> str:
 
 def _execute_ai_request(provider_name: str, effective_conf: dict, model: str, system_prompt: str, user_payload: str, json_mode: bool = True, timeout: int = 180) -> str:
     url = _get_provider_endpoint(provider_name, effective_conf)
+    allow_local = provider_name in LOCAL_PROVIDERS
+    _validate_outbound_url(url, allow_local=allow_local)
+
     headers_dict = _get_provider_headers(provider_name, effective_conf)
     body_data = _get_provider_body(provider_name, model, system_prompt, user_payload, json_mode)
     data = json.dumps(body_data).encode("utf-8")
@@ -659,10 +845,10 @@ def _execute_ai_request(provider_name: str, effective_conf: dict, model: str, sy
         print("HEADERS:", _redact_headers(dict(req.headers)))
         print("------------------------------")
 
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        resp_body = response.read().decode("utf-8", errors="replace")
-        resp_data = json.loads(resp_body)
-        return _extract_provider_response(provider_name, resp_data)
+    resp_bytes = _open_url_safely(req, timeout=timeout, allow_local=allow_local)
+    resp_body = resp_bytes.decode("utf-8", errors="replace")
+    resp_data = json.loads(resp_body)
+    return _extract_provider_response(provider_name, resp_data)
 
 def call_ai(payload: str) -> dict:
     _load_dotenv()
@@ -714,11 +900,17 @@ def call_ai(payload: str) -> dict:
         try:
             err_json = json.loads(error_body)
             error_msg = err_json.get("error", {}).get("message", error_body) if isinstance(err_json.get("error"), dict) else err_json.get("error", error_body)
-            raise Exception(f"HTTPError {e.code}: {error_msg}")
         except Exception:
-            raise Exception(f"HTTPError {e.code}: {error_body}")
+            error_msg = error_body
+        error_msg = str(error_msg)[:500]
+        if api_key and api_key in error_msg:
+            error_msg = error_msg.replace(api_key, _redact_secret(api_key))
+        raise Exception(f"HTTPError {e.code}: {error_msg}")
     except Exception as e:
-        raise Exception(f"AI API Error: {str(e)}")
+        err_text = str(e)
+        if api_key and api_key in err_text:
+            err_text = err_text.replace(api_key, _redact_secret(api_key))
+        raise Exception(f"AI API Error: {err_text}")
 
 def build_payload(scan_res: dict) -> str:
     parts = []
@@ -854,7 +1046,6 @@ def run_analysis_task(scan_id, path=None, is_folder=False, extract_dir=None, fil
                 SCANS[scan_id]["error"] = "The scan process exited unexpectedly. This usually means the folder had no readable files or was empty."
         save_scans()
     except Exception as e:
-        import traceback as _tb
         err_str = str(e).strip()
         if not err_str or err_str == '0':
             err_str = "An unexpected error occurred during analysis. The folder may be empty or contain only unsupported file types."
@@ -862,7 +1053,6 @@ def run_analysis_task(scan_id, path=None, is_folder=False, extract_dir=None, fil
             if scan_id in SCANS:
                 SCANS[scan_id]["status"] = "error"
                 SCANS[scan_id]["error"] = err_str
-                SCANS[scan_id]["error_detail"] = _tb.format_exc()
         save_scans()
     finally:
         if extract_dir:
@@ -941,22 +1131,32 @@ def modify_scan(scan_id):
             return jsonify({"success": True})
             
         if request.method == 'PUT':
-            data = request.json
-            if data and "name" in data:
-                SCANS[scan_id]["name"] = data["name"]
+            data = request.get_json(silent=True)
+            if isinstance(data, dict) and "name" in data:
+                new_name = str(data["name"]).strip()
+                new_name = "".join(ch for ch in new_name if ord(ch) >= 32 and ord(ch) != 127)[:200]
+                if not new_name:
+                    return jsonify({"success": False, "error": "Invalid scan name"}), 400
+                SCANS[scan_id]["name"] = new_name
                 save_scans()
                 return jsonify({"success": True})
             return jsonify({"success": False, "error": "No name provided"}), 400
 
 @app.route('/analyse', methods=['POST'])
 def analyse():
-    data = request.json
-    if not data or 'path' not in data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or 'path' not in data:
         return jsonify({"success": False, "error": "Missing path"}), 400
         
     path = str(data['path']).strip().strip('"').strip("'")
+    if not path or "\x00" in path:
+        return jsonify({"success": False, "error": "Invalid path"}), 400
     if not os.path.exists(path):
         return jsonify({"success": False, "error": f"Path not found: {path}"}), 404
+
+    resolved = Path(path).resolve()
+    if resolved == resolved.parent:
+        return jsonify({"success": False, "error": "Scanning a filesystem root directory is not allowed"}), 400
         
     scan_id = str(uuid.uuid4())
     with scans_lock:
@@ -1367,7 +1567,9 @@ def dummy_scan():
 @app.route('/api/config', methods=['GET', 'POST'])
 def handle_config():
     if request.method == 'POST':
-        data = request.json or {}
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Invalid JSON payload"}), 400
         provider = data.get("provider")
         api_key = data.get("api_key")
         model = data.get("model")
@@ -1375,6 +1577,7 @@ def handle_config():
         
         conf = load_config()
         if provider:
+            provider = str(provider).strip().lower()
             conf["provider"] = provider
             if provider not in conf or not isinstance(conf[provider], dict):
                 conf[provider] = {}
@@ -1383,10 +1586,14 @@ def handle_config():
             if model is not None and str(model).strip():
                 conf[provider]["model"] = str(model).strip()
             if base_url is not None and str(base_url).strip():
-                conf[provider]["base_url"] = str(base_url).strip()
+                clean_base_url = str(base_url).strip()
+                try:
+                    _validate_outbound_url(clean_base_url, allow_local=(provider in LOCAL_PROVIDERS))
+                except OutboundURLError as e:
+                    return jsonify({"success": False, "error": str(e)}), 400
+                conf[provider]["base_url"] = clean_base_url
             
-            with open(BASE_DIR / 'config.json', 'w', encoding='utf-8') as f:
-                json.dump(conf, f, indent=2)
+            _write_json_private(BASE_DIR / 'config.json', conf)
             return jsonify({"success": True})
         return jsonify({"success": False, "error": "No provider specified"}), 400
         
@@ -1454,7 +1661,9 @@ def handle_config():
 @app.route('/api/fetch-models', methods=['GET', 'POST'])
 def auto_fetch_models():
     if request.method == 'POST':
-        data = request.json or {}
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Invalid JSON payload"}), 400
         provider = data.get("provider", "openai")
         base_url = data.get("base_url")
         api_key = data.get("api_key")
@@ -1464,19 +1673,34 @@ def auto_fetch_models():
         api_key = request.args.get("api_key")
 
     provider = str(provider).strip().lower()
+    allow_local = provider in LOCAL_PROVIDERS
     conf = load_config()
     p_conf = conf.get(provider, {})
     if not isinstance(p_conf, dict):
         p_conf = {}
 
-    if not base_url:
-        base_url = p_conf.get("base_url") or DEFAULT_BASE_URLS.get(provider, "")
-        if not base_url:
-            cat_entry = DYNAMIC_CATALOG.get(provider) or {}
-            if isinstance(cat_entry, dict) and cat_entry.get("api"):
-                base_url = cat_entry["api"]
+    stored_base_url = p_conf.get("base_url") or DEFAULT_BASE_URLS.get(provider, "")
+    if not stored_base_url:
+        cat_entry = DYNAMIC_CATALOG.get(provider) or {}
+        if isinstance(cat_entry, dict) and cat_entry.get("api"):
+            stored_base_url = cat_entry["api"]
 
-    if not api_key:
+    custom_base_override = False
+    if base_url and str(base_url).strip():
+        base_url = str(base_url).strip()
+        try:
+            _validate_outbound_url(base_url, allow_local=allow_local)
+        except OutboundURLError as e:
+            return jsonify({"success": False, "error": str(e)}), 400
+        if stored_base_url and base_url.rstrip("/") != str(stored_base_url).rstrip("/"):
+            custom_base_override = True
+        elif not stored_base_url:
+            custom_base_override = True
+    else:
+        base_url = stored_base_url
+
+    # Do not forward stored credentials to an unconfigured caller-supplied base_url
+    if not api_key and not custom_base_override:
         api_key = _resolve_api_key(provider, p_conf)
 
     # 1. Ollama local
@@ -1484,13 +1708,13 @@ def auto_fetch_models():
         ollama_url = f"{(base_url or 'http://localhost:11434').rstrip('/')}/api/tags"
         try:
             req = urllib.request.Request(ollama_url)
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-                models = [m.get("name") for m in data.get("models", []) if m.get("name")]
-                if models:
-                    if "ollama" in DYNAMIC_CATALOG:
-                        DYNAMIC_CATALOG["ollama"]["models"] = models
-                    return jsonify({"success": True, "provider": provider, "models": models, "source": "live", "count": len(models)})
+            raw_bytes = _open_url_safely(req, timeout=3, allow_local=True)
+            data = json.loads(raw_bytes.decode('utf-8'))
+            models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+            if models:
+                if "ollama" in DYNAMIC_CATALOG:
+                    DYNAMIC_CATALOG["ollama"]["models"] = models
+                return jsonify({"success": True, "provider": provider, "models": models, "source": "live", "count": len(models)})
         except Exception:
             pass
         cat_models = (DYNAMIC_CATALOG.get("ollama") or {}).get("models", BUILTIN_MODELS.get("ollama", []))
@@ -1501,13 +1725,13 @@ def auto_fetch_models():
         lm_url = f"{(base_url or 'http://localhost:1234/v1').rstrip('/')}/models"
         try:
             req = urllib.request.Request(lm_url)
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-                models = [m.get("id") for m in data.get("data", []) if m.get("id")]
-                if models:
-                    if "lmstudio" in DYNAMIC_CATALOG:
-                        DYNAMIC_CATALOG["lmstudio"]["models"] = models
-                    return jsonify({"success": True, "provider": provider, "models": models, "source": "live", "count": len(models)})
+            raw_bytes = _open_url_safely(req, timeout=3, allow_local=True)
+            data = json.loads(raw_bytes.decode('utf-8'))
+            models = [m.get("id") for m in data.get("data", []) if m.get("id")]
+            if models:
+                if "lmstudio" in DYNAMIC_CATALOG:
+                    DYNAMIC_CATALOG["lmstudio"]["models"] = models
+                return jsonify({"success": True, "provider": provider, "models": models, "source": "live", "count": len(models)})
         except Exception:
             pass
         cat_models = (DYNAMIC_CATALOG.get("lmstudio") or {}).get("models", BUILTIN_MODELS.get("lmstudio", []))
@@ -1538,15 +1762,15 @@ def auto_fetch_models():
         try:
             headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "SkillScanner/1.0"}
             req = urllib.request.Request(models_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                d = json.loads(resp.read().decode('utf-8'))
-                raw_items = d.get("data", [])
-                if isinstance(raw_items, list):
-                    live_models = [m.get("id") for m in raw_items if isinstance(m, dict) and m.get("id")]
-                if live_models:
-                    if provider in DYNAMIC_CATALOG and isinstance(DYNAMIC_CATALOG[provider], dict):
-                        DYNAMIC_CATALOG[provider]["models"] = live_models
-                    return jsonify({"success": True, "provider": provider, "models": live_models, "source": "live", "count": len(live_models)})
+            raw_bytes = _open_url_safely(req, timeout=4, allow_local=allow_local)
+            d = json.loads(raw_bytes.decode('utf-8'))
+            raw_items = d.get("data", [])
+            if isinstance(raw_items, list):
+                live_models = [m.get("id") for m in raw_items if isinstance(m, dict) and m.get("id")]
+            if live_models:
+                if provider in DYNAMIC_CATALOG and isinstance(DYNAMIC_CATALOG[provider], dict):
+                    DYNAMIC_CATALOG[provider]["models"] = live_models
+                return jsonify({"success": True, "provider": provider, "models": live_models, "source": "live", "count": len(live_models)})
         except Exception:
             pass
 
@@ -1581,8 +1805,11 @@ def get_lmstudio_models():
 
 @app.route('/api/test-connection', methods=['POST'])
 def test_connection():
-    data = request.json or {}
-    provider = data.get("provider", "openai")
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "Invalid JSON payload"}), 400
+    provider = str(data.get("provider") or "openai").strip().lower()
+    allow_local = provider in LOCAL_PROVIDERS
     api_key = data.get("api_key")
     model = data.get("model")
     base_url = data.get("base_url")
@@ -1593,14 +1820,27 @@ def test_connection():
         p_conf = {}
 
     effective_conf = dict(p_conf)
-    if api_key:
-        effective_conf["api_key"] = str(api_key).strip()
-    if base_url:
-        effective_conf["base_url"] = str(base_url).strip()
+    stored_base = str(p_conf.get("base_url") or DEFAULT_BASE_URLS.get(provider, "") or "").rstrip("/")
+    custom_base_override = False
 
-    resolved_key = _resolve_api_key(provider, effective_conf)
-    if resolved_key:
-        effective_conf["api_key"] = resolved_key
+    if base_url and str(base_url).strip():
+        clean_base = str(base_url).strip()
+        try:
+            _validate_outbound_url(clean_base, allow_local=allow_local)
+        except OutboundURLError as e:
+            return jsonify({"success": False, "error": str(e)}), 400
+        effective_conf["base_url"] = clean_base
+        if not stored_base or clean_base.rstrip("/") != stored_base:
+            custom_base_override = True
+
+    if api_key and str(api_key).strip():
+        effective_conf["api_key"] = str(api_key).strip()
+    elif not custom_base_override:
+        resolved_key = _resolve_api_key(provider, effective_conf)
+        if resolved_key:
+            effective_conf["api_key"] = resolved_key
+    else:
+        effective_conf.pop("api_key", None)
 
     if not model:
         cat_entry = DYNAMIC_CATALOG.get(provider, {})

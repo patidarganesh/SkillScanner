@@ -1093,16 +1093,17 @@
             document.getElementById('screen-results').style.display = 'block';
 
             // Build Hero — security focused
-            const score = ai.overall_score || 0;
+            const score = Math.max(0, Math.min(100, Number(ai.overall_score) || 0));
             const colHex = getColorHex(score);
             let dots = "";
             for (let i = 1; i <= 10; i++) {
                 dots += (i <= score / 10) ? "●" : "○";
             }
 
-            const threatLevel = ai.threat_level || 'UNKNOWN';
+            const threatLevel = String(ai.threat_level || 'UNKNOWN');
             const isSafe = ai.safe_to_use ? "✅ Safe to Use" : "🚫 NOT Safe";
             const threatColor = threatLevel === 'CRITICAL' || threatLevel === 'HIGH' ? 'var(--red)' : threatLevel === 'MEDIUM' ? 'var(--orange)' : 'var(--green)';
+            const filesScannedCount = Number((ai.stats && ai.stats.files_scanned) || scan.readable_files || 0) || 0;
 
             document.getElementById('res-hero').innerHTML = `
                 <div class="score-circle">
@@ -1123,8 +1124,8 @@
                     </div>
                     <div class="hero-meta">
                         <div><span>Safety:</span> ${isSafe}</div>
-                        <div><span>Threat Level:</span> <b style="color:${threatColor}">${threatLevel}</b></div>
-                        <div><span>Scanned:</span> ${(ai.stats && ai.stats.files_scanned) || scan.readable_files || 0} files</div>
+                        <div><span>Threat Level:</span> <b style="color:${threatColor}">${escapeHtml(threatLevel)}</b></div>
+                        <div><span>Scanned:</span> ${filesScannedCount} files</div>
                     </div>
                 </div>
             `;
@@ -1140,18 +1141,19 @@
             filesDiv.innerHTML = '';
             const fileData = ai.file_risk_assessment || ai.files_understood || [];
             fileData.forEach(f => {
-                const risk = f.risk_level || f.quality || 'safe';
+                const filePath = String(f.path || 'unknown');
+                const risk = String(f.risk_level || f.quality || 'safe');
                 const riskColor = risk === 'dangerous' || risk === 'high_risk' ? 'score-low' : risk === 'medium_risk' ? 'score-med' : 'score-high';
-                const threats = f.threats_found !== undefined ? f.threats_found : (f.score || 0);
+                const threats = Number(f.threats_found !== undefined ? f.threats_found : (f.score || 0)) || 0;
 
                 let card = document.createElement('div');
                 card.className = `file-card glass-panel ${riskColor}`;
                 card.innerHTML = `
-                    <div class="f-name" title="${escapeHtml(f.path)}">📄 ${escapeHtml(f.path.split('/').pop())}</div>
+                    <div class="f-name" title="${escapeHtml(filePath)}">📄 ${escapeHtml(filePath.split('/').pop())}</div>
                     <div class="f-role" title="${escapeHtml(f.role || '')}">${escapeHtml(f.role || '')}</div>
                     <div class="f-score">
                         <span style="color:#fff;">Threats: ${threats}</span>
-                        <span>${escapeHtml((risk || '').toUpperCase().replace('_', ' '))}</span>
+                        <span>${escapeHtml(risk.toUpperCase().replace('_', ' '))}</span>
                     </div>
                 `;
                 filesDiv.appendChild(card);
@@ -1178,7 +1180,13 @@
 
             // Stats row
             const stats = ai.stats || {};
-            let counts = { critical: stats.critical || 0, high: stats.high || 0, medium: stats.medium || 0, safe: stats.safe_files || 0, risky: stats.risky_files || 0 };
+            let counts = {
+                critical: Number(stats.critical) || 0,
+                high: Number(stats.high) || 0,
+                medium: Number(stats.medium) || 0,
+                safe: Number(stats.safe_files) || 0,
+                risky: Number(stats.risky_files) || 0
+            };
             if (!stats.critical) {
                 allIssues.forEach(i => {
                     if (i.severity === 'critical') counts.critical++;
@@ -1196,7 +1204,7 @@
                 <div class="stat-card stat-missing"><div class="stat-num" id="st-risky">0</div><div class="stat-label">Risky Files</div></div>
             `;
             setTimeout(() => {
-                countUp(document.getElementById('st-total'), stats.files_scanned || scan.readable_files || 0, 1000);
+                countUp(document.getElementById('st-total'), Number(stats.files_scanned || scan.readable_files || 0) || 0, 1000);
                 countUp(document.getElementById('st-crit'), counts.critical, 1000);
                 countUp(document.getElementById('st-high'), counts.high, 1000);
                 countUp(document.getElementById('st-med'), counts.medium, 1000);
@@ -1212,7 +1220,7 @@
                 { id: 'high', label: `🔴 High [${counts.high}]` }, { id: 'medium', label: `⚠️ Medium [${counts.medium}]` },
                 { id: 'strength', label: `✅ Safe [${strengthCount}]` }
             ];
-            filtersDiv.innerHTML = fGroups.map(g => `<button class="filter-btn ${g.id === 'all' ? 'active' : ''}" onclick="applyFilter('${g.id}', this)">${g.label}</button>`).join('');
+            filtersDiv.innerHTML = fGroups.map(g => `<button class="filter-btn ${g.id === 'all' ? 'active' : ''}" onclick="applyFilter('${g.id}', this)">${escapeHtml(g.label)}</button>`).join('');
 
             renderIssues('all');
 

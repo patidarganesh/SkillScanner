@@ -568,7 +568,7 @@ def extract_security_sinks_and_slices(raw_text: str, rel_path: str) -> dict:
     for sl in slices[:30]:
         start_ln = sl[0] + 1
         end_ln = sl[-1] + 1
-        block_lines = [f"{i + 1:6d}: {lines[i]}" for i in sl]
+        block_lines = [f"{i + 1:6d}: {lines[i][:1000]}" for i in sl]
         slice_blocks.append(f"# --- Slice: Lines {start_ln}-{end_ln} ---\n" + "\n".join(block_lines))
         
     return {
@@ -636,7 +636,8 @@ def scan(path: str) -> dict:
             # 1. Guard against binary executables disguised with text extensions
             with open(file_path, 'rb') as f:
                 header = f.read(1024)
-            if header.startswith(b'\x7fELF') or header.startswith(b'MZ') or header.count(b'\x00') > 20:
+            macho_magics = (b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe', b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')
+            if header.startswith(b'\x7fELF') or header.startswith(b'MZ') or header.startswith(macho_magics) or header.count(b'\x00') > 20:
                 add_static_finding(
                     category="malware",
                     severity="critical",

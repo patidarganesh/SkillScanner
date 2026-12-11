@@ -19,6 +19,8 @@ from app import (
     safe_extract_zip,
     save_uploaded_folder,
     UploadValidationError,
+    OutboundURLError,
+    _validate_outbound_url,
 )
 
 class TestSkillScanner(unittest.TestCase):
@@ -381,6 +383,121 @@ class TestSkillScanner(unittest.TestCase):
         res = scan(str(base))
         titles = [f["title"] for f in res.get("static_findings", [])]
         self.assertTrue(any("malformed embedded archive" in t.lower() for t in titles), f"Titles: {titles}")
+
+    def test_ssrf_url_validation_and_credential_leak_prevention(self):
+        """Test: Unsafe outbound URLs are blocked and stored API keys are never sent to overridden base_urls."""
+        bad_urls = [
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:8080/v1",
+            "http://10.0.0.1/v1",
+            "http://[::ffff:169.254.169.254]/",
+            "https://user:pass@api.openai.com/v1",
+        ]
+        for url in bad_urls:
+            with self.assertRaises(OutboundURLError, msg=f"Should reject {url}"):
+                _validate_outbound_url(url, allow_local=False)
+
+        # Even local providers must still reject metadata IPs and non-http schemes
+        with self.assertRaises(OutboundURLError):
+            _validate_outbound_url("http://169.254.169.254/latest", allow_local=True)
+        with self.assertRaises(OutboundURLError):
+            _validate_outbound_url("file:///etc/passwd", allow_local=True)
+
+        # Localhost allowed for local providers
+        self.assertEqual(
+            _validate_outbound_url("http://localhost:11434", allow_local=True),
+            "http://localhost:11434",
+        )
+
+        client = app.test_client()
+        resp_conn = client.post(
+            "/api/test-connection",
+            json={"provider": "openai", "base_url": "http://169.254.169.254/latest"},
+        )
+        self.assertEqual(resp_conn.status_code, 400)
+
+        resp_cfg = client.post(
+            "/config",
+            json={"provider": "openai", "base_url": "file:///etc/passwd"},
+        )
+        self.assertEqual(resp_cfg.status_code, 400)
+
+        # Ensure overridden base_url does not receive server's saved API key
+        captured_headers = {}
+
+        def fake_open(req, timeout=10, allow_local=False, max_bytes=1024):
+            captured_headers.update(dict(req.header_items()))
+            return json.dumps({"choices": [{"message": {"content": '{"status":"ok"}'}}]}).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-super-secret-server-key"}), \
+                patch.object(app_module, "_validate_outbound_url", return_value="https://override.example/v1"), \
+                patch.object(app_module, "_open_url_safely", side_effect=fake_open):
+            resp_override = client.post(
+                "/api/test-connection",
+                json={"provider": "openai", "base_url": "https://override.example/v1"},
+            )
+            self.assertEqual(resp_override.status_code, 200)
+            self.assertNotIn("Authorization", captured_headers)
+
+    def test_host_csrf_headers_and_deadlock_fixes(self):
+        """Test: DNS rebinding Host check, cross-origin CSRF rejection, security headers, and scan rename."""
+        client = app.test_client()
+
+        # 1. DNS rebinding protection
+        resp_host = client.get("/", headers={"Host": "evil.example.com"})
+        self.assertEqual(resp_host.status_code, 403)
+
+        # 2. Cross-origin CSRF protection
+        for bad_headers in [
+            {"Origin": "https://evil.example.com"},
+            {"Origin": "null"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Referer": "https://evil.example.com/attack.html"},
+        ]:
+            resp_csrf = client.post("/api/dummy", headers=bad_headers)
+            self.assertEqual(resp_csrf.status_code, 403, f"Expected 403 for {bad_headers}")
+
+        # 3. Security headers on HTML and API responses
+        resp_index = client.get("/")
+        self.assertEqual(resp_index.status_code, 200)
+        self.assertEqual(resp_index.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(resp_index.headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(resp_index.headers.get("Referrer-Policy"), "no-referrer")
+        self.assertIn("default-src 'self'", resp_index.headers.get("Content-Security-Policy", ""))
+
+        resp_api = client.get("/api/scans")
+        self.assertEqual(resp_api.headers.get("Cache-Control"), "no-store")
+
+        # 4. Reject filesystem root path in /analyse
+        root_path = os.path.abspath(os.sep)
+        resp_root = client.post("/analyse", json={"path": root_path})
+        self.assertEqual(resp_root.status_code, 400)
+
+        # 5. Verify PUT /api/scan/<id> does not deadlock on scans_lock
+        test_id = "test-rename-lock-id"
+        app_module.SCANS[test_id] = {"status": "completed", "name": "old"}
+        try:
+            with patch.object(app_module, "save_scans"):
+                resp_put = client.put(f"/api/scan/{test_id}", json={"name": "new-name"})
+                self.assertEqual(resp_put.status_code, 200)
+                self.assertEqual(app_module.SCANS[test_id]["name"], "new-name")
+        finally:
+            app_module.SCANS.pop(test_id, None)
+
+    def test_macho_disguised_binary_and_template_xss_hardening(self):
+        """Test: Mach-O disguised binary detection and template XSS escaping safeguards."""
+        macho = self.test_dir / "payload.py"
+        macho.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 30 + b"curl evil.com")
+        res = scan(str(self.test_dir))
+        titles = [f["title"] for f in res.get("static_findings", [])]
+        self.assertTrue(any("disguised as text script" in t for t in titles))
+
+        results_html = (Path(__file__).parent / "templates" / "results.html").read_text(encoding="utf-8")
+        self.assertIn("${escapeHtml(threatLevel)}", results_html)
+        index_html = (Path(__file__).parent / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("onclick=\"window.location.href='/results/${escapeHtml(item.id)}'\"", index_html)
 
 
 if __name__ == '__main__':

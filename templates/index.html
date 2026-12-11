@@ -1195,7 +1195,7 @@
                     const el = document.createElement('div');
                     el.style.cssText = "display: flex; justify-content: space-between; align-items: center; background: rgba(0,0,0,0.3); padding: 12px 16px; border-radius: 8px; border: 1px solid var(--border);";
                     el.innerHTML = `
-                        <div style="flex-grow: 1; cursor: pointer;" onclick="window.location.href='/results/${escapeHtml(item.id)}'">
+                        <div class="history-item-link" style="flex-grow: 1; cursor: pointer;">
                             <div style="color: #fff; font-weight: bold; font-family: var(--font-head); margin-bottom: 4px;">${escapeHtml(item.name)}</div>
                             <div style="color: var(--muted); font-size: 0.8rem; display: flex; gap: 15px;">
                                 <span>${escapeHtml(dtStr)}</span>
@@ -1209,6 +1209,9 @@
                             <button class="delete-scan-btn" data-id="${escapeHtml(item.id)}" style="padding: 6px; font-size: 0.85rem; color: var(--red);" title="Delete">🗑️</button>
                         </div>
                     `;
+                    el.querySelector('.history-item-link').onclick = function() {
+                        window.location.href = '/results/' + encodeURIComponent(item.id);
+                    };
                     el.querySelector('.rename-scan-btn').onclick = function() {
                         renameScan(this.dataset.id, this.dataset.name);
                     };
@@ -1226,7 +1229,7 @@
             const newName = prompt("Enter new name for this scan:", currentName);
             if (!newName || newName.trim() === currentName) return;
             try {
-                await fetch(`/api/scan/${id}`, {
+                await fetch(`/api/scan/${encodeURIComponent(id)}`, {
                     method: 'PUT', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ name: newName.trim() })
                 });
@@ -1237,7 +1240,7 @@
         async function deleteScan(id) {
             if (!confirm("Delete this scan?")) return;
             try {
-                await fetch(`/api/scan/${id}`, { method: 'DELETE' });
+                await fetch(`/api/scan/${encodeURIComponent(id)}`, { method: 'DELETE' });
                 loadHistory();
             } catch (e) { alert("Failed to delete scan."); }
         }
