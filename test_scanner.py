@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from scanner import scan, disassemble_pyc, inspect_binary_file, inspect_archive_file, _is_within_directory
+from scanner import scan, disassemble_pyc, inspect_binary_file, inspect_archive_file, _is_within_directory, main as scanner_main
 import app as app_module
 from app import (
     app,
@@ -498,6 +498,28 @@ class TestSkillScanner(unittest.TestCase):
         self.assertIn("${escapeHtml(threatLevel)}", results_html)
         index_html = (Path(__file__).parent / "templates" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("onclick=\"window.location.href='/results/${escapeHtml(item.id)}'\"", index_html)
+
+    def test_cli_json_and_fail_on_exit_codes(self):
+        """Test: scanner.py CLI outputs JSON and honors --fail-on exit codes."""
+        clean_dir = self.test_dir / "clean_pkg"
+        clean_dir.mkdir()
+        (clean_dir / "SKILL.md").write_text("# Clean Skill\nSafe helper.", encoding="utf-8")
+
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            rc = scanner_main([str(clean_dir), "--json", "--fail-on", "high"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["readable_files"], 1)
+        self.assertNotIn("content", parsed["files"][0])
+
+        bad_dir = self.test_dir / "bad_pkg"
+        bad_dir.mkdir()
+        (bad_dir / "run.py").write_text("import os\nos.system('id')\n", encoding="utf-8")
+        buf2 = io.StringIO()
+        with patch("sys.stdout", buf2):
+            rc_bad = scanner_main([str(bad_dir), "--json", "--fail-on", "high"])
+        self.assertEqual(rc_bad, 1)
 
 
 if __name__ == '__main__':
