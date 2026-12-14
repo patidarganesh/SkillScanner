@@ -8,7 +8,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/patidarganesh/SkillScanner/actions/workflows/ci.yml"><img src="https://github.com/patidarganesh/SkillScanner/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/patidarganesh/SkillScanner/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+  <a href="https://github.com/patidarganesh/SkillScanner/blob/main/SECURITY.md"><img src="https://img.shields.io/badge/security-policy-green" alt="Security Policy" /></a>
   <a href="https://github.com/patidarganesh/SkillScanner/stargazers"><img src="https://img.shields.io/github/stars/patidarganesh/SkillScanner?style=flat" alt="Stars" /></a>
 </p>
 
@@ -242,7 +244,10 @@ The accuracy of the analysis depends heavily on the underlying LLM used. While S
 ## Development
 
 ```bash
-python app.py         # Full native runtime execution on local flask
+python app.py                                  # Full native runtime execution on local Flask UI
+python scanner.py ./path/to/skill --json       # Headless static & anti-evasion CLI scan
+python scanner.py ./path/to/skill --fail-on high
+python -m unittest -v test_scanner.py          # Run unit and security test suite
 ```
 
 <br/>

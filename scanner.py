@@ -8,6 +8,8 @@ import json
 import zipfile
 import tarfile
 import pathlib
+import argparse
+import sys
 from pathlib import Path
 
 READABLE = {
@@ -1088,3 +1090,64 @@ def scan(path: str) -> dict:
                         )
 
     return result
+
+
+SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def main(argv=None) -> int:
+    """CLI entrypoint for running SkillScanner static & anti-evasion checks."""
+    parser = argparse.ArgumentParser(
+        description="SkillScanner — Static & anti-evasion security scanner for AI skills and MCP packages."
+    )
+    parser.add_argument("target", help="Path to a skill folder or file to scan")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON report")
+    parser.add_argument(
+        "--include-content",
+        action="store_true",
+        help="Include extracted file contents/slices in JSON output",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=["critical", "high", "medium", "low", "info"],
+        default=None,
+        help="Exit with code 1 if any finding meets or exceeds this severity",
+    )
+    args = parser.parse_args(argv)
+
+    target_path = Path(args.target)
+    if not target_path.exists():
+        print(f"Error: target path not found: {args.target}", file=sys.stderr)
+        return 2
+
+    res = scan(str(target_path))
+    findings = res.get("static_findings", [])
+
+    if args.json:
+        output = dict(res)
+        if not args.include_content:
+            output["files"] = [
+                {k: v for k, v in f.items() if k != "content"} for f in res.get("files", [])
+            ]
+        print(json.dumps(output, indent=2))
+    else:
+        print(f"SkillScanner Report: {res.get('name')} ({res.get('input_type')})")
+        print(
+            f"Files scanned: {res.get('readable_files', 0)} readable, "
+            f"{res.get('skipped_files', 0)} skipped | Static findings: {len(findings)}"
+        )
+        for sf in findings:
+            print(
+                f"  [{str(sf.get('severity', 'info')).upper()}] "
+                f"{sf.get('title')} ({sf.get('location')})"
+            )
+
+    if args.fail_on:
+        threshold = SEVERITY_ORDER[args.fail_on]
+        if any(SEVERITY_ORDER.get(str(f.get("severity", "info")).lower(), 0) >= threshold for f in findings):
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
